@@ -1,57 +1,54 @@
-import pandas as pd
-import pickle
 import os
+import pickle
 
-from sklearn.model_selection import train_test_split
-from sklearn.pipeline import Pipeline, FeatureUnion
+import pandas as pd
+from scipy.sparse import hstack
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import FunctionTransformer
-from sklearn.metrics import classification_report, accuracy_score
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.model_selection import train_test_split
 
-# ================= LOAD =================
-df = pd.read_csv("dataset/clean_data.csv")
+DATA_PATH = "dataset/clean_data.csv"
+MODEL_DIR = "models"
 
-X_text = df["clean_text"]
-X_extra = df[["char_count", "word_count"]]
+df = pd.read_csv(DATA_PATH)
+required_columns = {"clean_text", "char_count", "word_count", "label"}
+missing = required_columns.difference(df.columns)
+if missing:
+    raise ValueError(f"Dataset is missing required columns: {sorted(missing)}")
+
+X_text = df["clean_text"].fillna("")
+X_extra = df[["char_count", "word_count"]].fillna(0)
 y = df["label"]
 
-# ================= SPLIT =================
 X_train_text, X_test_text, X_train_extra, X_test_extra, y_train, y_test = train_test_split(
-    X_text, X_extra, y,
+    X_text,
+    X_extra,
+    y,
     test_size=0.2,
     random_state=42,
-    stratify=y
+    stratify=y,
 )
 
-# ================= FEATURE ENGINEERING =================
-
-tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1,2))
-
-# text features
+tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2))
 X_train_tfidf = tfidf.fit_transform(X_train_text)
 X_test_tfidf = tfidf.transform(X_test_text)
 
-import numpy as np
-X_train_final = np.hstack([X_train_tfidf.toarray(), X_train_extra.values])
-X_test_final = np.hstack([X_test_tfidf.toarray(), X_test_extra.values])
+# Keep TF-IDF sparse to avoid allocating a huge dense matrix.
+X_train = hstack([X_train_tfidf, X_train_extra.to_numpy()])
+X_test = hstack([X_test_tfidf, X_test_extra.to_numpy()])
 
-# ================= MODEL =================
 model = LogisticRegression(max_iter=1000)
+model.fit(X_train, y_train)
 
-print("Training...")
-model.fit(X_train_final, y_train)
+predictions = model.predict(X_test)
+print(f"Accuracy: {accuracy_score(y_test, predictions):.4f}")
+print(classification_report(y_test, predictions))
 
-# ================= EVALUATION =================
-y_pred = model.predict(X_test_final)
+os.makedirs(MODEL_DIR, exist_ok=True)
+with open(os.path.join(MODEL_DIR, "model.pkl"), "wb") as file:
+    pickle.dump(model, file)
+with open(os.path.join(MODEL_DIR, "tfidf.pkl"), "wb") as file:
+    pickle.dump(tfidf, file)
 
-print("Accuracy:", accuracy_score(y_test, y_pred))
-print(classification_report(y_test, y_pred))
-
-# ================= SAVE =================
-os.makedirs("models", exist_ok=True)
-
-pickle.dump(model, open("models/model.pkl", "wb"))
-pickle.dump(tfidf, open("models/tfidf.pkl", "wb"))
-
-print("Model Saved ")
+print("Model and TF-IDF vectorizer saved.")
