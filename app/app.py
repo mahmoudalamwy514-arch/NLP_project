@@ -1,123 +1,81 @@
-import streamlit as st
-import pickle
-import numpy as np
+from pathlib import Path
 import re
+import pickle
 
 import nltk
+import streamlit as st
 from nltk.corpus import stopwords
 from nltk.stem import WordNetLemmatizer
 from nltk.tokenize import TreebankWordTokenizer
+from scipy.sparse import csr_matrix, hstack
 
-# ================= PAGE CONFIG =================
-st.set_page_config(
-    page_title="Fake News Detection Dashboard",
-    page_icon="🧠",
-    layout="centered"
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MODEL_PATH = PROJECT_ROOT / "models" / "model.pkl"
+VECTORIZER_PATH = PROJECT_ROOT / "models" / "tfidf.pkl"
 
-# ================= LOAD MODEL =================
-model = pickle.load(open("models/model.pkl", "rb"))
-tfidf = pickle.load(open("models/tfidf.pkl", "rb"))
+st.set_page_config(page_title="Fake News Text Classifier", page_icon="📰")
+st.title("Fake News Text Classifier")
+st.write("Enter a news passage to see how the trained text classifier labels it. This is a learning project, not a fact-checking service.")
 
-# ================= NLTK SETUP =================
-nltk.download("stopwords")
-nltk.download("wordnet")
+@st.cache_resource
+def load_artifacts():
+    if not MODEL_PATH.is_file() or not VECTORIZER_PATH.is_file():
+        raise FileNotFoundError("Trained files are missing. Run preprocessing and training first.")
+    with MODEL_PATH.open("rb") as file:
+        model = pickle.load(file)
+    with VECTORIZER_PATH.open("rb") as file:
+        vectorizer = pickle.load(file)
+    return model, vectorizer
 
-stop_words = set(stopwords.words("english"))
-lemmatizer = WordNetLemmatizer()
-tokenizer = TreebankWordTokenizer()
+@st.cache_resource
+def load_nlp_resources():
+    nltk.download("stopwords", quiet=True)
+    nltk.download("wordnet", quiet=True)
+    return set(stopwords.words("english")), WordNetLemmatizer(), TreebankWordTokenizer()
 
-# ================= CLEANING =================
-def clean_text(text):
-    text = str(text).lower()
-    text = re.sub(r'\([^)]*\)', ' ', text)
-    text = re.sub(r'[^a-z\s]', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text
+try:
+    model, tfidf = load_artifacts()
+    stop_words, lemmatizer, tokenizer = load_nlp_resources()
+except (OSError, ValueError, LookupError, pickle.UnpicklingError) as error:
+    st.error(f"Could not load project resources: {error}")
+    st.stop()
 
 def preprocess(text):
-    text = clean_text(text)
+    text = str(text).lower()
+    text = re.sub(r"\([^)]*\)", " ", text)
+    text = re.sub(r"[^a-z\s]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
     tokens = tokenizer.tokenize(text)
-
     tokens = [
-        lemmatizer.lemmatize(w)
-        for w in tokens
-        if w not in stop_words and len(w) > 2
+        lemmatizer.lemmatize(word)
+        for word in tokens
+        if word not in stop_words and len(word) > 2
     ]
-
     return " ".join(tokens)
 
-# ================= SESSION STATE =================
-if "input_text" not in st.session_state:
-    st.session_state.input_text = ""
+news_text = st.text_area("News text", height=220, placeholder="Paste a news passage here...")
 
-def clear_text():
-    st.session_state.input_text = ""
-
-# ================= UI =================
-st.title("🧠 Fake News Detection System")
-st.markdown("### NLP + Machine Learning Dashboard")
-
-st.write("---")
-
-# ================= INPUT =================
-text = st.text_area(
-    "Enter News Text",
-    key="input_text",
-    height=200
-)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    predict_btn = st.button("🔍 Predict")
-
-with col2:
-    st.button("🧹 Clear", on_click=clear_text)
-
-# ================= PREDICTION =================
-if predict_btn:
-
-    if text.strip() == "":
-        st.warning("Please enter text first")
-
+if st.button("Classify text", type="primary", use_container_width=True):
+    if not news_text.strip():
+        st.warning("Enter some text before running the classifier.")
     else:
+        cleaned_text = preprocess(news_text)
+        char_count = len(cleaned_text)
+        word_count = len(cleaned_text.split())
+        text_features = tfidf.transform([cleaned_text])
+        extra_features = csr_matrix([[char_count, word_count]], dtype=float)
+        features = hstack([text_features, extra_features], format="csr")
 
-        # preprocess
-        cleaned = preprocess(text)
+        prediction = int(model.predict(features)[0])
+        probabilities = model.predict_proba(features)[0]
+        probability_by_class = dict(zip(model.classes_, probabilities))
+        fake_probability = float(probability_by_class.get(0, 0.0))
+        true_probability = float(probability_by_class.get(1, 0.0))
+        predicted_label = "Fake" if prediction == 0 else "True"
 
-        # features
-        char_count = len(cleaned)
-        word_count = len(cleaned.split())
-
-        tfidf_vec = tfidf.transform([cleaned]).toarray()
-
-        features = np.hstack([tfidf_vec, [[char_count, word_count]]])
-
-        # prediction
-        pred = model.predict(features)[0]
-        proba = model.predict_proba(features)[0]
-
-        fake_prob = proba[0]
-        true_prob = proba[1]
-
-        # ================= RESULTS =================
-        st.subheader("📊 Prediction Dashboard")
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric("Fake Probability", f"{fake_prob*100:.2f}%")
-        col2.metric("True Probability", f"{true_prob*100:.2f}%")
-        col3.metric("Prediction", "TRUE" if pred == 1 else "FAKE")
-
-        st.write("---")
-
-        # ================= CONFIDENCE BAR =================
-        st.subheader("📈 Confidence Level")
-        st.progress(float(true_prob))
-
-        # ================= FINAL RESULT =================
-        if pred == 1:
-            st.success("🟢 This News is MOST LIKELY TRUE")
-        else:
-            st.error("🔴 This News is MOST LIKELY FAKE")
+        st.subheader("Model output")
+        left, right = st.columns(2)
+        left.metric("Fake class score", f"{fake_probability * 100:.1f}%")
+        right.metric("True class score", f"{true_probability * 100:.1f}%")
+        st.info(f"Predicted label: **{predicted_label}**")
+        st.caption("These scores reflect the model's learned patterns. They do not establish whether the claims in the text are factually correct.")
